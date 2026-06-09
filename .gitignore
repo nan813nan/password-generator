@@ -1,0 +1,16 @@
+node_modules/
+.env
+*.log
+.DS_Store
+.vscode/
+.idea/
+
+# Go
+backend/password-generator.exe
+backend/password-generator
+
+# OS
+Thumbs.db
+*.swp
+*.swo
+*~
