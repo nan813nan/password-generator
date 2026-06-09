@@ -82,14 +82,202 @@
 <body class="min-h-screen bg-gray-50 dark:bg-gray-900 transition-colors duration-300">
     <div id="root"></div>
 
+    <!-- 客户端密码生成和强度检测（无后端时自动降级使用） -->
+    <script>
+        /**
+         * 浏览器加密级安全随机整数 [min, max)
+         */
+        function cryptoRandomInt(min, max) {
+            const range = max - min;
+            if (range <= 0) return min;
+            // 计算需要的字节数
+            const bits = Math.ceil(Math.log2(range));
+            const bytes = Math.ceil(bits / 8);
+            const maxValid = Math.floor((256 ** bytes) / range) * range;
+            const buf = new Uint8Array(bytes);
+            let val;
+            do {
+                crypto.getRandomValues(buf);
+                val = 0;
+                for (let i = 0; i < bytes; i++) val = (val << 8) | buf[i];
+            } while (val >= maxValid);
+            return min + (val % range);
+        }
+
+        //-------- 客户端密码生成器 --------
+
+        const CLIENT_UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        const CLIENT_LOWER = "abcdefghijklmnopqrstuvwxyz";
+        const CLIENT_DIGITS = "0123456789";
+        const CLIENT_SYMBOLS = "!@#$%^&*()_+-=[]{}|;:,.<>?~";
+        const CLIENT_AMBIGUOUS = new Set("0O1lI");
+
+        function clientBuildPool(opts) {
+            let pool = "";
+            function add(chars) {
+                for (const c of chars) {
+                    if (opts.excludeAmbiguous && CLIENT_AMBIGUOUS.has(c)) continue;
+                    pool += c;
+                }
+            }
+            if (opts.includeUpper) add(CLIENT_UPPER);
+            if (opts.includeLower) add(CLIENT_LOWER);
+            if (opts.includeDigits) add(CLIENT_DIGITS);
+            if (opts.includeSymbols) add(CLIENT_SYMBOLS);
+            return pool || CLIENT_LOWER;
+        }
+
+        function clientShuffle(str) {
+            const arr = [...str];
+            for (let i = arr.length - 1; i > 0; i--) {
+                const j = cryptoRandomInt(0, i + 1);
+                [arr[i], arr[j]] = [arr[j], arr[i]];
+            }
+            return arr.join("");
+        }
+
+        function clientGenerate(opts) {
+            const len = Math.max(8, Math.min(32, opts.length || 16));
+            const pool = clientBuildPool(opts);
+            // 确保每种类型至少一个字符
+            let pwd = "";
+            const sets = [
+                { chars: CLIENT_UPPER, enabled: opts.includeUpper },
+                { chars: CLIENT_LOWER, enabled: opts.includeLower },
+                { chars: CLIENT_DIGITS, enabled: opts.includeDigits },
+                { chars: CLIENT_SYMBOLS, enabled: opts.includeSymbols },
+            ];
+            for (const { chars, enabled } of sets) {
+                if (enabled && chars.length > 0) {
+                    let c;
+                    do {
+                        c = chars[cryptoRandomInt(0, chars.length)];
+                    } while (opts.excludeAmbiguous && CLIENT_AMBIGUOUS.has(c));
+                    pwd += c;
+                }
+            }
+            while (pwd.length < len) pwd += pool[cryptoRandomInt(0, pool.length)];
+            pwd = clientShuffle(pwd);
+            const entropy = pwd.length * Math.log2(pool.length);
+            return { password: pwd, entropy: Math.round(entropy * 10) / 10 };
+        }
+
+        //-------- 客户端密码强度分析 --------
+
+        function clientAnalyze(password) {
+            if (!password) return { score: 0, level: "极弱", entropy: 0, suggestions: ["请输入密码"] };
+            const chars = [...password];
+            const len = chars.length;
+
+            // 字符类型统计
+            let hasU = false, hasL = false, hasD = false, hasS = false;
+            let cntU = 0, cntL = 0, cntD = 0, cntS = 0;
+            for (const c of chars) {
+                if (c >= "A" && c <= "Z") { hasU = true; cntU++; }
+                else if (c >= "a" && c <= "z") { hasL = true; cntL++; }
+                else if (c >= "0" && c <= "9") { hasD = true; cntD++; }
+                else { hasS = true; cntS++; }
+            }
+            let types = 0;
+            if (hasU) types++; if (hasL) types++; if (hasD) types++; if (hasS) types++;
+
+            // 长度分
+            let lenScore;
+            if (len < 6) lenScore = len * 5;
+            else if (len < 8) lenScore = 30 + (len - 6) * 10;
+            else if (len < 12) lenScore = 40 + (len - 8) * 10;
+            else if (len < 16) lenScore = 70 + (len - 12) * 5;
+            else if (len < 20) lenScore = 85 + (len - 16) * 3;
+            else lenScore = 100;
+
+            // 多样性分
+            let divScore = types * 25;
+            if (len > 0 && types >= 2) {
+                let balanced = true;
+                if (hasU && cntU / len < 0.15) balanced = false;
+                if (hasL && cntL / len < 0.15) balanced = false;
+                if (balanced && divScore < 90) divScore += 10;
+            }
+
+            // 熵分
+            let poolSize = 0;
+            if (hasU) poolSize += 26;
+            if (hasL) poolSize += 26;
+            if (hasD) poolSize += 10;
+            if (hasS) poolSize += 32;
+            if (poolSize === 0) poolSize = 26;
+            const entropy = len * Math.log2(poolSize);
+            let entScore;
+            if (entropy >= 128) entScore = 100;
+            else if (entropy >= 100) entScore = 85 + (entropy - 100) * 0.5;
+            else if (entropy >= 80) entScore = 70 + (entropy - 80) * 0.75;
+            else if (entropy >= 60) entScore = 50 + (entropy - 60) * 1.0;
+            else if (entropy >= 40) entScore = 30 + (entropy - 40) * 1.0;
+            else if (entropy >= 20) entScore = 10 + (entropy - 20) * 1.0;
+            else entScore = entropy * 0.5;
+
+            // 模式惩罚
+            let penalty = 0;
+            const lower = password.toLowerCase();
+            // 重复字符
+            let consec = 1, has3 = false, has2 = false;
+            for (let i = 1; i < chars.length; i++) {
+                if (chars[i] === chars[i - 1]) { consec++; if (consec >= 3) has3 = true; if (consec >= 2) has2 = true; }
+                else consec = 1;
+            }
+            if (has3) penalty -= 20; else if (has2) penalty -= 10;
+            // 序列
+            const codes = [...lower].map(c => c.charCodeAt(0));
+            let seq = false;
+            for (let i = 0; i <= codes.length - 3; i++) {
+                if ((codes[i+1] === codes[i]+1 && codes[i+2] === codes[i]+2) || (codes[i+1] === codes[i]-1 && codes[i+2] === codes[i]-2)) { seq = true; break; }
+            }
+            if (seq) penalty -= 20;
+            // 键盘模式
+            const kb = ["qwerty","qwertz","azerty","asdfgh","zxcvbn","1qaz","2wsx","3edc","4rfv","qaz","wsx","edc","rfv"];
+            if (kb.some(p => lower.includes(p))) penalty -= 25;
+            // 常见弱密码
+            const common = new Set(["password","123456","12345678","qwerty","abc123","monkey","1234567","letmein","trustno1","dragon","baseball","iloveyou","master","sunshine","ashley","bailey","shadow","123123","654321","superman","qazwsx","michael","football","admin","welcome","1234567890","000000","111111","666666","888888","test","guest","root"]);
+            if (common.has(lower)) penalty -= 40;
+            // 全同类型
+            if (len > 1) {
+                const cat = c => { if (c >= "A" && c <= "Z") return 1; if (c >= "a" && c <= "z") return 2; if (c >= "0" && c <= "9") return 3; return 4; };
+                const first = cat(chars[0]);
+                if (chars.every(c => cat(c) === first)) penalty -= 30;
+            }
+
+            let score = Math.round(Math.max(0, Math.min(100, lenScore * 0.25 + divScore * 0.30 + entScore * 0.30 + penalty * 0.15)));
+
+            // 等级
+            let level;
+            if (score >= 80) level = "极强"; else if (score >= 60) level = "强"; else if (score >= 40) level = "中"; else if (score >= 20) level = "弱"; else level = "极弱";
+
+            // 建议
+            const sug = [];
+            if (len < 12) sug.push("建议将密码长度增加到至少12个字符");
+            else if (len < 16 && score < 70) sug.push("增加密码长度可以提高安全性");
+            if (!hasU) sug.push("添加大写字母 (A-Z)");
+            if (!hasL) sug.push("添加小写字母 (a-z)");
+            if (!hasD) sug.push("添加数字 (0-9)");
+            if (!hasS) sug.push("添加特殊符号 (如 !@#$%^&*)");
+            if (has3) sug.push("避免使用连续重复的字符（如 aaa）");
+            if (seq) sug.push("避免使用连续递增或递减的字符序列（如 abc、123）");
+            if (kb.some(p => lower.includes(p))) sug.push("避免使用键盘布局模式（如 qwerty）");
+
+            return { score, level, entropy: Math.round(entropy * 10) / 10, suggestions: score >= 80 ? [] : [...new Set(sug)] };
+        }
+
+        // 暴露到全局，供 React 使用
+        window.clientGenerate = clientGenerate;
+        window.clientAnalyze = clientAnalyze;
+    </script>
+
     <script type="text/babel">
         const { useState, useEffect, useCallback, useRef } = React;
 
         // ==================== API 基础 URL ====================
-        // 自动适配：本地开发用 localhost，部署后同源访问
-        const API_BASE = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
-            ? '/api'
-            : '/api';
+        // API 基础路径：优先用后端，不可用时自动降级为客户端计算
+        const API_BASE = '/api';
 
         // ==================== 工具函数 ====================
         const getStrengthColor = (score) => {
@@ -477,13 +665,19 @@
                     const data = await res.json();
                     setGeneratedPassword(data.password);
                     setGeneratedEntropy(data.entropy);
-                    // 添加到历史记录（保留最近10条）
                     setHistory(prev => {
                         const next = [{ password: data.password, entropy: data.entropy, time: Date.now() }, ...prev];
                         return next.slice(0, 10);
                     });
-                } catch (err) {
-                    setGenError('生成密码失败，请确保后端服务已启动');
+                } catch {
+                    // 后端不可用，降级为客户端生成
+                    const data = window.clientGenerate(opts);
+                    setGeneratedPassword(data.password);
+                    setGeneratedEntropy(data.entropy);
+                    setHistory(prev => {
+                        const next = [{ password: data.password, entropy: data.entropy, time: Date.now() }, ...prev];
+                        return next.slice(0, 10);
+                    });
                 } finally {
                     setGenLoading(false);
                 }
@@ -503,7 +697,8 @@
                     const data = await res.json();
                     setStrengthResult(data);
                 } catch {
-                    setStrengthResult(null);
+                    // 后端不可用，降级为客户端分析
+                    setStrengthResult(window.clientAnalyze(checkPassword));
                 } finally {
                     setCheckLoading(false);
                 }
@@ -512,7 +707,6 @@
             // 从历史记录选择密码进行检测
             const handleSelectFromHistory = useCallback((password) => {
                 setCheckPassword(password);
-                // 自动触发检测
                 fetch(`${API_BASE}/check-strength`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -520,7 +714,7 @@
                 })
                     .then(res => res.json())
                     .then(data => setStrengthResult(data))
-                    .catch(() => {});
+                    .catch(() => setStrengthResult(window.clientAnalyze(password)));
             }, []);
 
             // 清空历史
